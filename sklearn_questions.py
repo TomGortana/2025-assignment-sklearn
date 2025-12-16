@@ -59,6 +59,7 @@ from sklearn.model_selection import BaseCrossValidator
 from sklearn.utils.validation import check_is_fitted
 from sklearn.utils.validation import validate_data
 from sklearn.metrics.pairwise import pairwise_distances
+from sklearn.utils.multiclass import check_classification_targets
 
 
 class KNearestNeighbors(ClassifierMixin, BaseEstimator):
@@ -82,6 +83,13 @@ class KNearestNeighbors(ClassifierMixin, BaseEstimator):
         self : instance of KNearestNeighbors
             The current instance of the classifier
         """
+        X, y = validate_data(self, X, y, ensure_2d=True)
+        check_classification_targets(y)
+
+        self.classes_ = np.unique(y)
+        self.X_train_ = X
+        self.y_train_ = y
+
         return self
 
     def predict(self, X):
@@ -97,7 +105,22 @@ class KNearestNeighbors(ClassifierMixin, BaseEstimator):
         y : ndarray, shape (n_test_samples,)
             Predicted class labels for each test data sample.
         """
-        y_pred = np.zeros(X.shape[0])
+        check_is_fitted(self, ['X_train_', 'y_train_'])
+        X = validate_data(self, X, reset=False)
+
+        distances = pairwise_distances(
+            X, self.X_train_, metric='euclidean'
+            )
+        neighbor_idx = np.argsort(distances, axis=1)[:, :self.n_neighbors]
+
+        y_pred = np.zeros(X.shape[0], dtype=self.y_train_.dtype)
+        for i, row_idx in enumerate(neighbor_idx):
+            labels = self.y_train_[row_idx]
+            values, counts = np.unique(
+                labels, return_counts=True
+                )
+            y_pred[i] = values[np.argmax(counts)]
+
         return y_pred
 
     def score(self, X, y):
@@ -115,7 +138,12 @@ class KNearestNeighbors(ClassifierMixin, BaseEstimator):
         score : float
             Accuracy of the model computed for the (X, y) pairs.
         """
-        return 0.
+        y_pred = self.predict(X)
+        correct_predictions = np.sum(y_pred == y)
+        total_predictions = y.shape[0]
+        if total_predictions > 0:
+            return correct_predictions / total_predictions
+        return 0.0
 
 
 class MonthlySplit(BaseCrossValidator):
@@ -155,7 +183,21 @@ class MonthlySplit(BaseCrossValidator):
         n_splits : int
             The number of splits.
         """
-        return 0
+        if self.time_col == 'index':
+            time_data = X.index
+        else:
+            time_data = X[self.time_col]
+
+        if not pd.api.types.is_datetime64_any_dtype(time_data):
+            raise ValueError(
+                f"The column '{self.time_col}' should be of datetime type."
+            )
+
+        dates = pd.to_datetime(time_data)
+        month_keys = sorted(list(set([(d.year, d.month) for d in dates])))
+        if len(month_keys) < 2:
+            return 0
+        return len(month_keys) - 1
 
     def split(self, X, y, groups=None):
         """Generate indices to split data into training and test set.
@@ -177,12 +219,36 @@ class MonthlySplit(BaseCrossValidator):
         idx_test : ndarray
             The testing set indices for that split.
         """
+        if self.time_col == 'index':
+            data_time = X.index
+        else:
+            data_time = X[self.time_col]
 
-        n_samples = X.shape[0]
+        if not pd.api.types.is_datetime64_any_dtype(data_time):
+            raise ValueError(
+                f"The column '{self.time_col}' should be of datetime type."
+            )
+
+        dates = pd.to_datetime(data_time)
+        month_keys = sorted({(d.year, d.month) for d in dates})
+        date_list = list(dates)
+
         n_splits = self.get_n_splits(X, y, groups)
-        for i in range(n_splits):
-            idx_train = range(n_samples)
-            idx_test = range(n_samples)
+        if n_splits == 0:
+            return
+
+        for split_idx in range(n_splits):
+            train_month = month_keys[split_idx]
+            test_month = month_keys[split_idx + 1]
+
+            train_idx = []
+            test_idx = []
+            for i, d in enumerate(date_list):
+                key = (d.year, d.month)
+                if key == train_month:
+                    train_idx.append(i)
+                elif key == test_month:
+                    test_idx.append(i)
             yield (
-                idx_train, idx_test
+                train_idx, test_idx
             )
